@@ -75,9 +75,12 @@ globalThis.fetch = async (url, options = {}) => {
     discordEnvoyes.push({ url, methode: options.method, corps: JSON.parse(options.body) })
     return json(200, {})
   }
+  if (url.startsWith('https://discord.com/api/v10/') && fauxDiscord) return fauxDiscord(url, options)
   throw new Error(`fetch inattendu : ${url}`)
 }
 const discordEnvoyes = []
+/** L'API du bot Discord (salons, messages, rôles, membres), branchée par les tests des rôles d'activité */
+let fauxDiscord = null
 
 let horloge = 1_000_000
 const env = { url: URL_SUPABASE, cleService: 'cle-service', site: SITE, origines: [SITE], maintenant: () => horloge }
@@ -948,5 +951,141 @@ await test('grade : un agent sans Discord lié n’appelle pas Discord', async (
 await test('commandes : réservées au créateur', async () => {
   assert.equal((await appel('jeton-A', { action: 'discord_commandes' })).statut, 403)
 })
+
+console.log('Discord : rôles d’activité')
+{
+  const G = '1569271113001865256'
+  const VOIR = String(1 << 10)
+  const ROLES = [
+    { id: 'r-habitue', name: '⟨💬⟩Habitué' },
+    { id: 'r-pilier', name: '⟨🔥⟩Pilier' },
+    { id: 'r-veteran', name: '⟨🏛️⟩Vétéran' },
+    { id: 'r-legende', name: '⟨💎⟩Légende' },
+    { id: 'r-autre', name: 'Pionnier' },
+  ]
+  // Des identifiants de messages croissants, comme les snowflakes de Discord
+  let prochainId = 1000n
+  const messages = { '11': [], '14': [] }
+  let t0 = Date.parse('2026-12-01T10:00:00Z')
+  function poster(salon, auteur, ecartSecondes, extra = {}) {
+    t0 += ecartSecondes * 1000
+    const id = String(prochainId++)
+    messages[salon].push({ id, timestamp: new Date(t0).toISOString(), type: 0, author: { id: auteur }, ...extra })
+  }
+  const membres = { '111': { roles: ['r-autre'] }, '222': { roles: [] } }
+  const lus = []
+  const patchs = []
+  fauxDiscord = async (url, options) => {
+    assert.equal(new Headers(options.headers).get('Authorization'), 'Bot jeton-bot')
+    const chemin = url.replace('https://discord.com/api/v10', '')
+    const dernier = (s) => messages[s].at(-1)?.id ?? null
+    if (chemin === `/guilds/${G}/channels`)
+      return json(200, [
+        { id: '11', type: 0, last_message_id: dernier('11'), permission_overwrites: [] },
+        // Salon privé : jamais lu
+        { id: '12', type: 0, last_message_id: '999999', permission_overwrites: [{ id: G, type: 0, deny: VOIR }] },
+        { id: '13', type: 15, permission_overwrites: [] },
+      ])
+    if (chemin === `/guilds/${G}/threads/active`) return json(200, { threads: [{ id: '14', type: 11, parent_id: '13', last_message_id: dernier('14') }] })
+    if (chemin === `/guilds/${G}/roles`) return json(200, ROLES)
+    const m = chemin.match(/^\/channels\/(\d+)\/messages\?after=(\d+)&limit=100$/)
+    if (m) {
+      assert.ok(messages[m[1]], `salon lu sans être public : ${m[1]}`)
+      lus.push(m[1])
+      // Comme Discord : les 100 messages qui suivent « after », du plus récent au plus ancien
+      return json(200, messages[m[1]].filter((x) => BigInt(x.id) > BigInt(m[2])).slice(0, 100).reverse())
+    }
+    const mm = chemin.match(/^\/guilds\/\d+\/members\/(\d+)$/)
+    if (mm) {
+      if (!membres[mm[1]]) return json(404, { message: 'Unknown Member' })
+      if (options.method === 'PATCH') {
+        const corps = JSON.parse(options.body)
+        patchs.push({ id: mm[1], roles: corps.roles })
+        membres[mm[1]].roles = corps.roles
+        return json(200, membres[mm[1]])
+      }
+      return json(200, membres[mm[1]])
+    }
+    throw new Error(`appel Discord inattendu : ${chemin}`)
+  }
+  env.discord = 'jeton-bot'
+  const passage = () => appel(null, { action: 'discord_activite' })
+  const rouvrir = () => admin("update prive.discord_activite_tour set le = now() - interval '1 hour'")
+  const compte = async (id) => (await admin('select messages, palier from prive.discord_activite where discord_id = $1', [id])).rows[0]
+
+  // 111 : 120 messages espacés (sur deux pages), 222 : 5 messages en rafale (1 seul compte), un bot, un webhook, un message système
+  for (let i = 0; i < 120; i++) poster('11', '111', 40)
+  for (let i = 0; i < 5; i++) poster('11', '222', 2)
+  poster('11', '444', 60, { author: { id: '444', bot: true } })
+  poster('11', '222', 60, { webhook_id: 'w' })
+  poster('11', '222', 60, { type: 7 })
+  // Un post de forum : 333 n'est plus sur le serveur
+  for (let i = 0; i < 60; i++) poster('14', '333', 40)
+
+  await test('premier passage : messages comptés, anti-flood, salons privés jamais lus', async () => {
+    const r = await passage()
+    assert.equal(r.statut, 200, r.texte)
+    assert.equal(r.corps.messages, 188)
+    assert.deepEqual(await compte('111'), { messages: 120, palier: 1 })
+    assert.equal((await compte('222')).messages, 1)
+    assert.equal(await compte('444'), undefined)
+    assert.ok(!lus.includes('12'))
+  })
+  await test('le rôle du palier est posé, les autres rôles du membre sont gardés', async () => {
+    assert.deepEqual(patchs, [{ id: '111', roles: ['r-autre', 'r-habitue'] }])
+    // 333 a quitté le serveur : palier noté sans appel PATCH
+    assert.deepEqual(await compte('333'), { messages: 60, palier: 1 })
+  })
+  await test('deux passages ne se chevauchent pas', async () => {
+    const r = await passage()
+    assert.ok(r.corps.ignore, r.texte)
+  })
+  await test('passage suivant : seuls les nouveaux messages comptent, le rôle monte d’un palier', async () => {
+    await rouvrir()
+    lus.length = 0
+    patchs.length = 0
+    for (let i = 0; i < 200; i++) poster('11', '111', 31)
+    const r = await passage()
+    assert.equal(r.statut, 200, r.texte)
+    assert.equal(r.corps.messages, 200)
+    // Deux pages pleines puis une vide ; le post du forum, sans nouveau message, n'est pas relu
+    assert.deepEqual(lus, ['11', '11', '11'])
+    assert.deepEqual(await compte('111'), { messages: 320, palier: 2 })
+    assert.deepEqual(patchs, [{ id: '111', roles: ['r-autre', 'r-pilier'] }])
+  })
+  await test('sans nouveau message : aucun appel aux messages ni aux rôles', async () => {
+    await rouvrir()
+    lus.length = 0
+    patchs.length = 0
+    const r = await passage()
+    assert.equal(r.corps.messages, 0)
+    assert.deepEqual(lus, [])
+    assert.deepEqual(patchs, [])
+  })
+  await test('/activite : messages, rang et prochain rôle', async () => {
+    const r = await interaction({ type: 2, token: 't3', member: { user: { id: '111' } }, data: { name: 'activite' } })
+    assert.equal(r.corps.type, 4, r.texte)
+    const champs = Object.fromEntries(r.corps.data.embeds[0].fields.map((f) => [f.name, f.value]))
+    assert.equal(champs['Messages comptés'], '320')
+    assert.equal(champs['Rang'], '1 sur 3')
+    assert.equal(champs['Rôle'], 'Pilier')
+    assert.match(champs['Prochain rôle'], /^Vétéran dans 680 messages$/)
+    const autre = await interaction({ type: 2, token: 't4', member: { user: { id: '111' } }, data: { name: 'activite', options: [{ name: 'membre', value: 'inconnu' }] } })
+    assert.match(autre.corps.data.content, /aucun message compté/)
+  })
+  await test('les fonctions des rôles d’activité sont réservées à la clé de service', async () => {
+    for (const f of ['discord_activite_debut()', "discord_activite_lire('111')"]) {
+      await assert.rejects(
+        db.transaction(async (tx) => {
+          await tx.exec('set local role authenticated')
+          return tx.query(`select public.${f}`)
+        }),
+        /permission denied/,
+      )
+    }
+  })
+  delete env.discord
+  fauxDiscord = null
+}
 
 console.log(`\n${reussis} tests réussis${process.exitCode ? ', des échecs' : ''}.`)

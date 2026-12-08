@@ -18,6 +18,7 @@ import { ACTIONS_JCJ, traiterJcj } from './jcj'
 import { ACTIONS_RECO, traiterReco } from './reconfinement'
 import { traiterPush } from './push'
 import { installerCommandes, synchroniserGrade, traiterInteraction } from './discord'
+import { synchroniserActivite } from './activite'
 
 export type { Environnement } from './commun'
 
@@ -268,6 +269,8 @@ export async function traiter(req: Request, env: Environnement): Promise<Respons
     if (!corps || typeof corps !== 'object') throw new Erreur(400, 'Requête invalide')
     // Notifications sur l'appareil : réveillée par pg_cron, sans joueur ; vide la file d'attente (serveur/push.ts)
     if (corps.action === 'push') return repondreJson(200, await traiterPush(env))
+    // Rôles d'activité du Discord : réveillée par pg_cron toutes les 15 minutes, sans joueur (serveur/activite.ts)
+    if (corps.action === 'discord_activite') return repondreJson(200, await synchroniserActivite(env))
     const idJoueur = await joueur(env, req)
     const maintenant = (env.maintenant ?? Date.now)()
     switch (corps.action) {

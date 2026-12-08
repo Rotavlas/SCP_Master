@@ -1,12 +1,14 @@
 /**
  * Le Discord de la communauté, côté serveur (fonction Edge « duel ») :
  *  - le grade d'un agent suit son niveau d'accréditation (rôles 0 à 5), posé par le bot (secret discordBotSecret) ;
- *  - les commandes /carte, /profil et /podium du bot (interactions HTTP signées par Discord, clé publique ci-dessous) ;
+ *  - les commandes /carte, /profil, /podium et /activite du bot (interactions HTTP signées par Discord, clé publique ci-dessous) ;
+ *  - les rôles d'activité (Habitué, Pilier, Vétéran, Légende) : serveur/activite.ts ;
  *  - l'installation de ces commandes sur le serveur, réservée au créateur.
  * Les identifiants ci-dessous ne sont pas des secrets ; le jeton du bot, lui, ne vit que dans les secrets de la fonction.
  */
 import { RARETES, TYPES, designation, nomClasse } from '../src/data/catalogue'
 import type { Carte } from '../src/types'
+import { reponseActivite } from './activite'
 import { Erreur, base, rpc, type Environnement } from './commun'
 
 export const DISCORD = {
@@ -33,7 +35,7 @@ const SITE = 'https://scp-masters.vercel.app'
 /** discordClePublique : seulement pour les tests (une clé générée), sinon celle de l'application */
 type EnvDiscord = Environnement & { discord?: string; discordClePublique?: string; discordDiffere?: boolean }
 
-async function bot(env: EnvDiscord, chemin: string, init: RequestInit = {}): Promise<Response> {
+export async function bot(env: EnvDiscord, chemin: string, init: RequestInit = {}): Promise<Response> {
   if (!env.discord) throw new Erreur(503, 'Bot Discord non configuré (secret discordBotSecret absent)')
   return fetch(`${API}${chemin}`, {
     ...init,
@@ -79,6 +81,11 @@ const COMMANDES = [
     options: [{ type: 3, name: 'pseudo', description: 'Pseudo de l’agent', required: true }],
   },
   { name: 'podium', description: 'Le podium de la dernière Épreuve et le haut du classement' },
+  {
+    name: 'activite',
+    description: 'Tes messages comptés sur le serveur et ton prochain rôle d’activité',
+    options: [{ type: 6, name: 'membre', description: 'Voir l’activité d’un autre membre', required: false }],
+  },
 ]
 
 /** Installe (ou met à jour) les commandes sur le serveur de la communauté ; réservé au créateur */
@@ -207,6 +214,9 @@ interface Interaction {
   token: string
   application_id?: string
   data?: { name: string; options?: { name: string; value: string }[] }
+  /** Qui lance la commande (member sur un serveur, user en message privé) */
+  member?: { user: { id: string } }
+  user?: { id: string }
 }
 
 declare const EdgeRuntime: { waitUntil(p: Promise<unknown>): void } | undefined
@@ -234,7 +244,13 @@ export async function traiterInteraction(req: Request, env: EnvDiscord): Promise
           ? await reponseProfil(env, option('pseudo'))
           : i.data!.name === 'podium'
             ? await reponsePodium(env)
-            : { content: 'Commande inconnue.' }
+            : i.data!.name === 'activite'
+              ? await (async () => {
+                  const auteur = i.member?.user.id ?? i.user?.id ?? ''
+                  const cible = option('membre') || auteur
+                  return reponseActivite(env, cible, cible === auteur)
+                })()
+              : { content: 'Commande inconnue.' }
     } catch (e) {
       console.error('Discord : commande', i.data!.name, e instanceof Error ? e.message : e)
       return { content: 'Le terminal de la Fondation ne répond pas, réessayez dans un instant.' }
